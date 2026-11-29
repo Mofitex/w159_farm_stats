@@ -7,13 +7,16 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   refresh:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
       - name: Trigger refresh and wait
         env:
           APP_URL: ${{ secrets.APP_URL }}
@@ -53,3 +56,17 @@ jobs:
 
           echo "Timed out waiting for the refresh."
           exit 1
+
+      # Keeps the repository active so GitHub does not disable the schedule
+      # after 60 days without commits.
+      - name: Heartbeat
+        if: success()
+        run: |
+          set -e
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          mkdir -p .github
+          date -u +"%Y-%m-%dT%H:%M:%SZ" > .github/last-refresh.txt
+          git add .github/last-refresh.txt
+          git commit -m "chore: daily refresh heartbeat" || exit 0
+          git push
