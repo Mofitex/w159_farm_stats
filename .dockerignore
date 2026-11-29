@@ -1,0 +1,10 @@
+.venv/
+data/
+__pycache__/
+*.pyc
+.git/
+.github/
+*.db
+*.db-wal
+*.db-shm
+README.md

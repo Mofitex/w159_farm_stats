@@ -94,7 +94,8 @@ The database lives at `data/tracker.db`.
 | `GET /api/daily/players?date=&q=&sort=combined&limit=50&offset=0` | Per-player combined breakdown (date or `all`) |
 | `GET /api/export_daily.csv` | CSV export of daily combined totals |
 | `GET /api/export_daily_players.csv?date=` | CSV export of the per-player breakdown |
-| `POST /api/refresh` | Start a collection pass now |
+| `POST /api/refresh` | Start a collection pass now (public UI, 5 min cooldown) |
+| `POST /api/cron/refresh` | Secured daily trigger (`X-Refresh-Token`) |
 | `GET /api/export.csv?metric=loot_res` | CSV export of the leaderboard |
 | `GET /docs` | Interactive OpenAPI docs |
 
@@ -116,6 +117,64 @@ tw-loot-tracker/
 ├─ run.bat
 └─ requirements.txt
 ```
+
+---
+
+## Deploy with daily refresh
+
+GitHub Pages cannot run this app: it needs Python, SQLite and a scheduled scraper.
+Use GitHub for the code and a small Docker host with a persistent disk.
+
+### 1. Upload to GitHub
+
+```bash
+git remote add origin https://github.com/Mofitex/w159_farm_stats.git
+git push -u origin main
+```
+
+### 2. Deploy the container
+
+Use the included `Dockerfile` on any host with a persistent volume
+(Render, Railway, Fly.io, a VPS...).
+
+- **Persistent disk** mounted at `/data` (SQLite lives there)
+- Environment:
+  - `TW_DATA_DIR=/data`
+  - `REFRESH_TOKEN=<long random secret>`
+  - `POLL_INTERVAL_HOURS=24`
+- Health check path: `/api/health`
+- The app listens on `$PORT` (default `8000`)
+
+Render example:
+
+1. **New → Web Service**, connect this repo, choose **Docker**.
+2. Add a disk: mount path `/data`, 1 GB.
+3. Add the environment variables above.
+4. Set the health check path to `/api/health`.
+
+### 3. Daily refresh at a fixed time
+
+The included workflow `.github/workflows/daily-refresh.yml` runs at **06:00 UTC**,
+calls the secured endpoint and waits for completion.
+
+In the GitHub repo, open **Settings → Secrets and variables → Actions** and add:
+
+| Secret | Value |
+| --- | --- |
+| `APP_URL` | `https://your-service.onrender.com` |
+| `REFRESH_TOKEN` | the same secret configured on the host |
+
+Run it manually from **Actions → Daily data refresh → Run workflow**.
+Edit the `cron:` line to change the time. GitHub cron is UTC and can be delayed a
+few minutes; adjust for daylight saving if you need a fixed local time.
+
+> Free hosts may sleep. The workflow request wakes the service, and the persistent
+> disk keeps the SQLite history. Without a persistent disk the database is lost on
+> every restart/redeploy.
+
+The app also has an internal 24 h scheduler, but the GitHub Action guarantees a run
+even after a sleep, restart or redeploy. To start with the local history, copy
+`data/tracker.db` into the mounted volume once.
 
 ---
 

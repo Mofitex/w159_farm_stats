@@ -1,0 +1,55 @@
+name: Daily data refresh
+
+on:
+  schedule:
+    # 06:00 UTC every day. Adjust to your preferred fixed UTC time.
+    - cron: "0 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Trigger refresh and wait
+        env:
+          APP_URL: ${{ secrets.APP_URL }}
+          REFRESH_TOKEN: ${{ secrets.REFRESH_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "${APP_URL}" ] || [ -z "${REFRESH_TOKEN}" ]; then
+            echo "Missing APP_URL or REFRESH_TOKEN repository secret."
+            exit 1
+          fi
+
+          echo "Triggering refresh at ${APP_URL}"
+          curl --fail --silent --show-error --max-time 180 \
+            -X POST "${APP_URL%/}/api/cron/refresh" \
+            -H "X-Refresh-Token: ${REFRESH_TOKEN}"
+          echo
+
+          echo "Waiting for the refresh to finish..."
+          for i in $(seq 1 90); do
+            sleep 10
+            status=$(curl --fail --silent --show-error --max-time 60 \
+              "${APP_URL%/}/api/status")
+            running=$(echo "$status" | jq -r '.running')
+            if [ "$running" = "false" ]; then
+              error=$(echo "$status" | jq -r '.last_error // empty')
+              if [ -n "$error" ]; then
+                echo "Refresh failed: $error"
+                exit 1
+              fi
+              echo "Refresh complete."
+              echo "$status" | jq '{players, last_ok_poll, metrics}'
+              exit 0
+            fi
+            echo "Still running (${i}/90)..."
+          done
+
+          echo "Timed out waiting for the refresh."
+          exit 1

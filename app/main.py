@@ -6,11 +6,12 @@ import asyncio
 import csv
 import io
 import logging
+import time
 from contextlib import asynccontextmanager, suppress
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, Header, HTTPException, Query
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 
@@ -70,6 +71,9 @@ app = FastAPI(
 )
 
 app.mount("/static", StaticFiles(directory=config.STATIC_DIR), name="static")
+
+_last_public_refresh = 0.0
+_PUBLIC_REFRESH_COOLDOWN = 300.0
 
 
 # --------------------------------------------------------------------------
@@ -473,10 +477,31 @@ async def daily_players(
 
 @app.post("/api/refresh")
 async def refresh() -> dict[str, Any]:
+    global _last_public_refresh
+    if scraper.is_running():
+        return {"started": False, "message": "A refresh is already running."}
+    now = time.monotonic()
+    if now - _last_public_refresh < _PUBLIC_REFRESH_COOLDOWN:
+        remaining = int(_PUBLIC_REFRESH_COOLDOWN - (now - _last_public_refresh))
+        return {
+            "started": False,
+            "message": f"Please wait {remaining}s before refreshing again.",
+        }
+    _last_public_refresh = now
+    asyncio.create_task(_refresh_task())
+    return {"started": True, "message": "Refresh started. This can take a minute or two."}
+
+
+@app.post("/api/cron/refresh")
+async def cron_refresh(
+    x_refresh_token: str | None = Header(default=None),
+) -> dict[str, Any]:
+    if not config.CRON_TOKEN or x_refresh_token != config.CRON_TOKEN:
+        raise HTTPException(401, "Invalid refresh token")
     if scraper.is_running():
         return {"started": False, "message": "A refresh is already running."}
     asyncio.create_task(_refresh_task())
-    return {"started": True, "message": "Refresh started. This can take a minute or two."}
+    return {"started": True, "message": "Scheduled refresh started."}
 
 
 async def _refresh_task() -> None:

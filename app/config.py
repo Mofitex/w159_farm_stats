@@ -6,8 +6,12 @@ import os
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-DATA_DIR = ROOT / "data"
+DATA_DIR = Path(os.getenv("TW_DATA_DIR", str(ROOT / "data")))
 STATIC_DIR = Path(__file__).resolve().parent / "static"
+
+# Shared secret for the external daily trigger (GitHub Actions).
+# If empty, the /api/cron/refresh endpoint is disabled.
+CRON_TOKEN = os.getenv("REFRESH_TOKEN", "")
 
 # World / server
 WORLD = os.getenv("TW_WORLD", "en159")
