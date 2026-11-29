@@ -1,0 +1,210 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>World 159 Loot Tracker — Tribal Wars</title>
+  <meta name="description" content="Track resources plundered and resources gathered by every player in Tribal Wars world 159.">
+  <link rel="stylesheet" href="/static/style.css?v=4">
+</head>
+<body>
+  <header class="topbar">
+    <div class="wrap topbar-inner">
+      <div class="brand">
+        <div class="mark">⚔</div>
+        <div>
+          <h1>World 159 <span>Loot Tracker</span></h1>
+          <p>Resources plundered &amp; gathered &middot; en159.tribalwars.net</p>
+        </div>
+      </div>
+      <div class="top-actions">
+        <span class="badge" id="worldBadge"><span class="dot" id="statusDot"></span><span id="worldLabel">en159</span></span>
+        <span class="muted small" id="lastUpdated">Loading…</span>
+        <button class="btn primary" id="refreshBtn" type="button">Refresh now</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="wrap">
+    <section class="cards" aria-label="Summary">
+      <div class="card">
+        <div class="k">Players tracked</div>
+        <div class="v" id="statPlayers">—</div>
+        <div class="s" id="statPlayersSub">waiting for first poll…</div>
+      </div>
+      <div class="card gold">
+        <div class="k">Σ Resources plundered</div>
+        <div class="v" id="statLoot">—</div>
+        <div class="s" id="statLootSub">best single day per player</div>
+      </div>
+      <div class="card green">
+        <div class="k">Σ Resources gathered</div>
+        <div class="v" id="statScav">—</div>
+        <div class="s" id="statScavSub">best single day per player</div>
+      </div>
+      <div class="card">
+        <div class="k">Poll interval</div>
+        <div class="v" id="statPolls">—</div>
+        <div class="s" id="statPollsSub">polls stored</div>
+      </div>
+    </section>
+
+    <div class="viewbar">
+      <div class="tabs view-tabs" role="tablist" aria-label="Dashboard view">
+        <button class="tab active" type="button" data-view="leaderboard" role="tab">Leaderboard</button>
+        <button class="tab" type="button" data-view="guilds" role="tab">Guilds</button>
+      </div>
+      <span class="muted small" id="viewHint">Per-player records &amp; deltas</span>
+    </div>
+
+    <section class="panel" id="leaderboardPanel" aria-label="Player leaderboard">
+      <div class="panel-head">
+        <div class="tabs" role="tablist">
+          <button class="tab active gold" type="button" data-metric="loot_res" role="tab">Resources plundered</button>
+          <button class="tab" type="button" data-metric="scavenge" role="tab">Resources gathered</button>
+          <button class="tab" type="button" data-metric="combined" role="tab">Combined</button>
+        </div>
+        <div class="controls">
+          <div class="field">
+            <input id="search" type="search" placeholder="Search player or tribe…" autocomplete="off" spellcheck="false">
+          </div>
+          <button class="multi-trigger" id="tribeTrigger" type="button" aria-haspopup="listbox" aria-expanded="false">
+            <span class="multi-trigger-label" id="tribeTriggerLabel">All tribes</span>
+            <span class="count hidden" id="tribeCount">0</span>
+            <span class="chevron">▾</span>
+          </button>
+          <label class="check"><input type="checkbox" id="hideZero"> Hide 0</label>
+          <a class="btn ghost" id="exportBtn" href="/api/export.csv?metric=loot_res">CSV</a>
+        </div>
+      </div>
+
+      <div class="table-wrap">
+        <table id="leaderboardTable">
+          <thead id="leaderboardHead">
+            <tr>
+              <th class="num" style="width:52px">#</th>
+              <th class="sortable" data-sort="name">Player <span class="arrow">↕</span></th>
+              <th>Tribe</th>
+              <th class="num sortable" data-sort="points">Points <span class="arrow">↕</span></th>
+              <th class="num sortable" data-sort="villages">Villages <span class="arrow">↕</span></th>
+              <th class="num sortable" data-sort="score">Best day <span class="arrow">↕</span></th>
+              <th>Set on</th>
+              <th class="num sortable" data-sort="delta_1d">Δ 24h <span class="arrow">↕</span></th>
+              <th class="num sortable" data-sort="delta_7d">Δ 7d <span class="arrow">↕</span></th>
+            </tr>
+          </thead>
+          <tbody id="tbody">
+            <tr><td colspan="9"><div class="empty">Loading players…</div></td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="pager">
+        <div id="pagerInfo">—</div>
+        <div class="buttons">
+          <button class="btn" id="prevBtn" type="button" disabled>← Prev</button>
+          <button class="btn" id="nextBtn" type="button" disabled>Next →</button>
+        </div>
+      </div>
+    </section>
+
+    <section class="panel hidden" id="guildPanel" aria-label="Guild ranking">
+      <div class="panel-head">
+        <div>
+          <h2 class="panel-title">Guild ranking</h2>
+          <p class="panel-sub">All guilds ranked by plundered + gathered combined</p>
+        </div>
+        <div class="controls">
+          <div class="field">
+            <input id="guildSearch" type="search" placeholder="Search guild…" autocomplete="off" spellcheck="false">
+          </div>
+          <label class="check"><input type="checkbox" id="guildHideZero"> Hide 0</label>
+          <a class="btn ghost" id="guildsExportBtn" href="/api/export_guilds.csv">CSV</a>
+        </div>
+      </div>
+
+      <div class="daily-stats" id="guildStats"></div>
+
+      <div class="table-wrap">
+        <table class="daily-table guild-table" id="guildTable">
+          <thead>
+            <tr>
+              <th class="num" style="width:64px">#</th>
+              <th class="sortable" data-gsort="tag">Guild <span class="arrow">↕</span></th>
+              <th class="num sortable" data-gsort="players">Players <span class="arrow">↕</span></th>
+              <th class="num sortable" data-gsort="points">Points <span class="arrow">↕</span></th>
+              <th class="num sortable" data-gsort="villages">Villages <span class="arrow">↕</span></th>
+              <th class="num sortable" data-gsort="loot_res">Plundered <span class="arrow">↕</span></th>
+              <th class="num sortable" data-gsort="scavenge">Gathered <span class="arrow">↕</span></th>
+              <th class="num sortable" data-gsort="combined">Combined <span class="arrow">↕</span></th>
+              <th class="num sortable" data-gsort="avg">Avg / player <span class="arrow">↕</span></th>
+            </tr>
+          </thead>
+          <tbody id="guildTbody">
+            <tr><td colspan="9"><div class="empty">Loading guilds…</div></td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <p class="note daily-note">
+        Guild totals are the sum of each member's latest best-day records:
+        <strong>plundered + gathered = combined</strong>. Players without a guild are excluded.
+        Click a guild to see its players in the Leaderboard.
+      </p>
+    </section>
+
+    <p class="note">
+      <strong>How this works.</strong> InnoGames does not expose a cumulative loot total publicly. The
+      <em>“In a day”</em> rankings show each player's <strong>best single day</strong> for
+      <em>Resources plundered</em> and <em>Resources gathered</em> (scavenging), plus the date that record was set.
+      This tracker snapshots both leaderboards once a day, so Δ 24h / Δ 7d show how much each player's
+      record has grown since then. Negative deltas are not expected; “—” means there is not enough history yet.
+      The <strong>Combined</strong> tab adds each player's plundered and gathered records together.
+      The <strong>Guilds</strong> tab ranks every tribe by the sum of its members' combined totals.
+      Data is collected from public guest pages of <strong>en159.tribalwars.net</strong>.
+    </p>
+  </main>
+
+  <div class="modal hidden" id="modal" role="dialog" aria-modal="true" aria-labelledby="mName">
+    <div class="modal-card">
+      <button class="modal-close" id="modalClose" type="button" aria-label="Close">×</button>
+      <div class="m-head">
+        <div class="avatar" id="mAvatar">?</div>
+        <div>
+          <h2 id="mName">Player</h2>
+          <div class="m-meta" id="mMeta"></div>
+        </div>
+      </div>
+      <div class="m-grid" id="mStats"></div>
+      <div class="tabs m-tabs" role="tablist">
+        <button class="tab active gold" type="button" data-mmetric="loot_res">Resources plundered</button>
+        <button class="tab" type="button" data-mmetric="scavenge">Resources gathered</button>
+        <button class="tab" type="button" data-mmetric="combined">Combined</button>
+      </div>
+      <div class="chart-box">
+        <div class="chart-head">
+          <span class="t" id="mChartTitle">Record growth</span>
+          <span class="chart-legend"><span class="legend-dot" id="mLegendDot"></span><span id="mLegendText">best day</span></span>
+        </div>
+        <div class="chart" id="mChart"></div>
+      </div>
+      <p class="m-note" id="mNote"></p>
+    </div>
+  </div>
+
+  <div class="multi-panel hidden" id="tribePanel" role="listbox" aria-multiselectable="true">
+    <div class="multi-search-wrap">
+      <input id="tribeSearch" type="search" placeholder="Search tribes…" autocomplete="off" spellcheck="false">
+    </div>
+    <div class="multi-toolbar">
+      <button type="button" class="link-btn" id="tribeClear">Clear</button>
+      <button type="button" class="link-btn" id="tribeSelectAll">Select all</button>
+    </div>
+    <div class="multi-options" id="tribeOptions"></div>
+    <div class="multi-empty hidden" id="tribeEmpty">No tribes match.</div>
+  </div>
+
+  <div id="toast" aria-live="polite"></div>
+  <script src="/static/app.js?v=4"></script>
+</body>
+</html>
