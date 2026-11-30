@@ -214,14 +214,30 @@ def insert_snapshots(
         )
 
 
+def _parse_ts(value: str) -> datetime:
+    return datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+
+
+def _poll_offsets(conn: sqlite3.Connection, metric: str) -> list[sqlite3.Row]:
+    return conn.execute(
+        """
+        SELECT s.poll_id, MAX(s.polled_at) AS polled_at
+        FROM snapshots s
+        JOIN polls p ON p.id = s.poll_id
+        WHERE s.metric=? AND p.status='ok'
+        GROUP BY s.poll_id
+        ORDER BY s.poll_id DESC
+        """,
+        (metric,),
+    ).fetchall()
+
+
 def _state_map(
-    conn: sqlite3.Connection, metric: str, cutoff: str | None = None
+    conn: sqlite3.Connection, metric: str, poll_id: int | None = None
 ) -> dict[int, sqlite3.Row]:
-    """Latest snapshot per player for a metric, optionally at/before a cutoff."""
-    if cutoff is None:
-        # Every successful poll writes one row per player, so the newest poll
-        # is the complete latest state. This avoids scanning all history.
-        latest = conn.execute(
+    """Snapshot rows for one poll (default: the latest successful poll)."""
+    if poll_id is None:
+        row = conn.execute(
             """
             SELECT MAX(s.poll_id)
             FROM snapshots s
@@ -230,52 +246,69 @@ def _state_map(
             """,
             (metric,),
         ).fetchone()
-        if not latest or latest[0] is None:
+        if not row or row[0] is None:
             return {}
-        rows = conn.execute(
-            """
-            SELECT player_id, score, record_date, rank, polled_at
-            FROM snapshots
-            WHERE metric=? AND poll_id=?
-            """,
-            (metric, latest[0]),
-        )
-        return {int(r["player_id"]): r for r in rows}
+        poll_id = int(row[0])
 
-    sql = """
+    rows = conn.execute(
+        """
         SELECT player_id, score, record_date, rank, polled_at
-        FROM (
-            SELECT player_id, score, record_date, rank, polled_at,
-                   ROW_NUMBER() OVER (
-                       PARTITION BY player_id ORDER BY polled_at DESC
-                   ) AS rn
-            FROM snapshots
-            WHERE metric = ?
-    """
-    params: list[Any] = [metric]
-    if cutoff:
-        sql += " AND polled_at <= ?"
-        params.append(cutoff)
-    sql += ") WHERE rn = 1"
-    return {int(r["player_id"]): r for r in conn.execute(sql, params)}
+        FROM snapshots
+        WHERE metric=? AND poll_id=?
+        """,
+        (metric, poll_id),
+    )
+    return {int(r["player_id"]): r for r in rows}
 
 
-def dashboard(
+def _closest_poll(
     conn: sqlite3.Connection,
     metric: str,
-    cutoff_1d: str,
-    cutoff_7d: str,
-) -> list[dict[str, Any]]:
+    latest: sqlite3.Row,
+    target_hours: float,
+    tolerance_hours: float,
+) -> sqlite3.Row | None:
+    """Pick the poll closest to `latest` minus `target_hours`.
+
+    A strict "at or before 24h ago" cutoff is wrong when daily polls drift
+    slightly later each day: it skips yesterday's poll and compares against
+    the poll from two days ago. Picking the nearest poll with a tolerance
+    compares the intended day instead.
+    """
+    latest_t = _parse_ts(latest["polled_at"])
+    target = latest_t - timedelta(hours=target_hours)
+    tolerance = tolerance_hours * 3600
+    best: tuple[float, sqlite3.Row] | None = None
+    for row in _poll_offsets(conn, metric):
+        if int(row["poll_id"]) == int(latest["poll_id"]):
+            continue
+        diff = abs((_parse_ts(row["polled_at"]) - target).total_seconds())
+        if diff <= tolerance and (best is None or diff < best[0]):
+            best = (diff, row)
+    return best[1] if best else None
+
+
+def dashboard(conn: sqlite3.Connection, metric: str) -> list[dict[str, Any]]:
     players = [dict(r) for r in conn.execute("SELECT * FROM players")]
-    latest = _state_map(conn, metric)
-    day_ago = _state_map(conn, metric, cutoff_1d)
-    week_ago = _state_map(conn, metric, cutoff_7d)
+    polls = _poll_offsets(conn, metric)
+    if not polls:
+        return []
+
+    latest = polls[0]
+    day_poll = _closest_poll(conn, metric, latest, 24, 12)
+    week_poll = _closest_poll(conn, metric, latest, 24 * 7, 36)
+
+    latest_map = _state_map(conn, metric, int(latest["poll_id"]))
+    day_map = _state_map(conn, metric, int(day_poll["poll_id"])) if day_poll else {}
+    week_map = (
+        _state_map(conn, metric, int(week_poll["poll_id"])) if week_poll else {}
+    )
 
     out: list[dict[str, Any]] = []
     for p in players:
-        cur = latest.get(int(p["id"]))
-        d1 = day_ago.get(int(p["id"]))
-        d7 = week_ago.get(int(p["id"]))
+        cur = latest_map.get(int(p["id"]))
+        d1 = day_map.get(int(p["id"]))
+        d7 = week_map.get(int(p["id"]))
         score = int(cur["score"]) if cur else 0
         out.append(
             {
@@ -289,7 +322,9 @@ def dashboard(
                 "record_date": cur["record_date"] if cur else None,
                 "day_rank": cur["rank"] if cur else None,
                 "delta_1d": (score - int(d1["score"])) if d1 else None,
+                "delta_1d_at": day_poll["polled_at"] if day_poll else None,
                 "delta_7d": (score - int(d7["score"])) if d7 else None,
+                "delta_7d_at": week_poll["polled_at"] if week_poll else None,
                 "last_seen": p["last_seen"],
             }
         )
@@ -302,14 +337,10 @@ def _combined_delta(a: int | None, b: int | None) -> int | None:
     return a + b
 
 
-def combined_dashboard(
-    conn: sqlite3.Connection, cutoff_1d: str, cutoff_7d: str
-) -> list[dict[str, Any]]:
+def combined_dashboard(conn: sqlite3.Connection) -> list[dict[str, Any]]:
     """Per-player combined total: plundered record + gathered record."""
-    loot_rows = dashboard(conn, "loot_res", cutoff_1d, cutoff_7d)
-    scav_rows = {
-        r["id"]: r for r in dashboard(conn, "scavenge", cutoff_1d, cutoff_7d)
-    }
+    loot_rows = dashboard(conn, "loot_res")
+    scav_rows = {r["id"]: r for r in dashboard(conn, "scavenge")}
     out: list[dict[str, Any]] = []
     for loot in loot_rows:
         scav = scav_rows.get(loot["id"], {})
@@ -330,9 +361,11 @@ def combined_dashboard(
                 "delta_1d": _combined_delta(
                     loot["delta_1d"], scav.get("delta_1d")
                 ),
+                "delta_1d_at": loot.get("delta_1d_at"),
                 "delta_7d": _combined_delta(
                     loot["delta_7d"], scav.get("delta_7d")
                 ),
+                "delta_7d_at": loot.get("delta_7d_at"),
                 "last_seen": loot["last_seen"],
             }
         )

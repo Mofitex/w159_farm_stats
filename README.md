@@ -58,9 +58,16 @@ villages, tribe tags).
 
 ### A note on deltas
 
-Because the source is a *record*, a flat line means the player did not beat their best day.
-Deltas are exact for “new record minus old record”, not a reconstruction of every attack.
-Negative deltas should not occur.
+The source is a *record*, so a flat delta means the player did not beat their best day.
+A delta is “new best-day record minus the earlier best-day record” — **not** a reconstruction
+of every attack or scavenging run. A player can loot a lot and still show 0 if the new day
+does not beat their record.
+
+Δ 24h / Δ 7d compare the latest snapshot with the **nearest snapshot to 24h / 7d earlier**
+(±12h / ±36h), not a strict “at or before” cutoff. This matters because daily polls drift by
+minutes: a strict cutoff can skip yesterday’s poll and compare against two days ago. Hover any
+delta in the UI to see the exact baseline timestamp. `—` means no suitable baseline poll exists
+yet. Negative deltas should not occur.
 
 ---
 

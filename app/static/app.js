@@ -119,6 +119,20 @@
     });
   }
 
+  function formatDateTime(iso) {
+    if (!iso) return "—";
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return iso;
+    return d.toLocaleString("en-US", {
+      month: "short",
+      day: "numeric",
+      hour: "2-digit",
+      minute: "2-digit",
+      timeZone: "UTC",
+      timeZoneName: "short",
+    });
+  }
+
   function shortDate(ts) {
     const d = new Date(ts);
     return d.toLocaleDateString("en-US", { month: "short", day: "numeric" });
@@ -424,11 +438,12 @@
   }
 
   // ------------------------------------------------------------------ table
-  function deltaHTML(v) {
-    if (v === null || v === undefined) return '<span class="none">—</span>';
+  function deltaHTML(v, title) {
+    const tip = title ? ` title="${esc(title)}"` : "";
+    if (v === null || v === undefined) return `<span class="none"${tip}>—</span>`;
     const cls = v > 0 ? "pos" : v < 0 ? "neg" : "";
     const sign = v > 0 ? "+" : "";
-    return `<span class="delta ${cls}">${sign}${nf.format(v)}</span>`;
+    return `<span class="delta ${cls}"${tip}>${sign}${nf.format(v)}</span>`;
   }
 
   function leaderboardHeaderHTML(label) {
@@ -496,6 +511,12 @@
     const parts = [];
     data.rows.forEach((r, i) => {
       const rank = data.offset + i + 1;
+      const d1tip = r.delta_1d_at
+        ? `Compared with the ${formatDateTime(r.delta_1d_at)} poll`
+        : "No ~24h baseline poll yet";
+      const d7tip = r.delta_7d_at
+        ? `Compared with the ${formatDateTime(r.delta_7d_at)} poll`
+        : "No ~7d baseline poll yet";
       const playerCell = `
         <td>
           <div class="player-cell">
@@ -515,8 +536,8 @@
             <td class="num"><span class="score">${fmt(r.loot_res)}</span></td>
             <td class="num"><span class="score green">${fmt(r.scavenge)}</span></td>
             <td class="num"><span class="score" style="color:var(--blue)">${fmt(r.combined)}</span></td>
-            <td class="num">${deltaHTML(r.delta_1d)}</td>
-            <td class="num">${deltaHTML(r.delta_7d)}</td>
+            <td class="num">${deltaHTML(r.delta_1d, d1tip)}</td>
+            <td class="num">${deltaHTML(r.delta_7d, d7tip)}</td>
           </tr>
         `);
       } else {
@@ -527,8 +548,8 @@
             ${playerCell}
             <td class="num"><span class="score${isLoot ? "" : " green"}">${fmt(r.score)}</span></td>
             <td><span class="date">${formatDate(r.record_date)}</span></td>
-            <td class="num">${deltaHTML(r.delta_1d)}</td>
-            <td class="num">${deltaHTML(r.delta_7d)}</td>
+            <td class="num">${deltaHTML(r.delta_1d, d1tip)}</td>
+            <td class="num">${deltaHTML(r.delta_7d, d7tip)}</td>
           </tr>
         `);
       }
@@ -602,11 +623,17 @@
     const statTitle = isCombined
       ? "Combined total"
       : `Best day (${METRIC_WORDS[state.detailMetric]})`;
+    const m1tip = metric.delta_1d_at
+      ? `Compared with the ${formatDateTime(metric.delta_1d_at)} poll`
+      : "No ~24h baseline poll yet";
+    const m7tip = metric.delta_7d_at
+      ? `Compared with the ${formatDateTime(metric.delta_7d_at)} poll`
+      : "No ~7d baseline poll yet";
     $("mStats").innerHTML = `
       <div class="m-stat"><div class="k">${statTitle}</div><div class="v" style="color:${color}">${fmt(metric.score)}</div></div>
       <div class="m-stat"><div class="k">Record set on</div><div class="v">${formatDate(metric.record_date)}</div></div>
-      <div class="m-stat"><div class="k">Δ 24h</div><div class="v">${deltaHTML(metric.delta_1d)}</div></div>
-      <div class="m-stat"><div class="k">Δ 7d</div><div class="v">${deltaHTML(metric.delta_7d)}</div></div>
+      <div class="m-stat"><div class="k">Δ 24h</div><div class="v">${deltaHTML(metric.delta_1d, m1tip)}</div></div>
+      <div class="m-stat"><div class="k">Δ 7d</div><div class="v">${deltaHTML(metric.delta_7d, m7tip)}</div></div>
     `;
 
     document.querySelectorAll("[data-mmetric]").forEach((tab) => {

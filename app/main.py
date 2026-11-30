@@ -80,10 +80,6 @@ _PUBLIC_REFRESH_COOLDOWN = 300.0
 # Helpers
 # --------------------------------------------------------------------------
 
-def _cutoffs() -> tuple[str, str]:
-    return db.iso_ago(24), db.iso_ago(24 * 7)
-
-
 def _parse_iso(value: str | None) -> datetime | None:
     if not value:
         return None
@@ -95,22 +91,31 @@ def _parse_iso(value: str | None) -> datetime | None:
         return None
 
 
-def _delta_from_series(series: list[dict[str, Any]], hours: int) -> int | None:
+def _delta_info(
+    series: list[dict[str, Any]], hours: float, tolerance_hours: float
+) -> tuple[int | None, str | None]:
+    """Delta vs the snapshot closest to `hours` before the latest snapshot."""
     if not series:
-        return None
-    cutoff = datetime.now(timezone.utc) - timedelta(hours=hours)
-    past: int | None = None
-    for point in series:
+        return None, None
+    latest = series[-1]
+    latest_stamp = _parse_iso(latest["polled_at"])
+    if latest_stamp is None:
+        return None, None
+
+    target = latest_stamp - timedelta(hours=hours)
+    tolerance = tolerance_hours * 3600
+    best: tuple[float, dict[str, Any]] | None = None
+    for point in series[:-1]:
         stamp = _parse_iso(point["polled_at"])
         if stamp is None:
             continue
-        if stamp <= cutoff:
-            past = int(point["score"])
-        else:
-            break
-    if past is None:
-        return None
-    return int(series[-1]["score"]) - past
+        diff = abs((stamp - target).total_seconds())
+        if diff <= tolerance and (best is None or diff < best[0]):
+            best = (diff, point)
+    if best is None:
+        return None, None
+    baseline = best[1]
+    return int(latest["score"]) - int(baseline["score"]), baseline["polled_at"]
 
 
 def _merge_histories(*series_list: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -150,9 +155,8 @@ def _sort_rows(
 
 def _guild_ranking() -> dict[str, Any]:
     """Aggregate each player's combined total by tribe tag."""
-    c1, c7 = _cutoffs()
     with db.session() as conn:
-        rows = db.combined_dashboard(conn, c1, c7)
+        rows = db.combined_dashboard(conn)
 
     groups: dict[str, dict[str, Any]] = {}
     for row in rows:
@@ -216,7 +220,6 @@ async def health() -> dict[str, Any]:
 
 @app.get("/api/status")
 async def status() -> dict[str, Any]:
-    c1, c7 = _cutoffs()
     with db.session() as conn:
         last = db.last_poll(conn)
         last_ok = db.last_poll(conn, only_ok=True)
@@ -234,7 +237,7 @@ async def status() -> dict[str, Any]:
             "metrics": {},
         }
         for metric, label in config.METRICS.items():
-            rows = db.dashboard(conn, metric, c1, c7)
+            rows = db.dashboard(conn, metric)
             total = sum(r["score"] for r in rows)
             tracked = sum(1 for r in rows if r["score"] > 0)
             gainers = [r for r in rows if r["delta_1d"] is not None]
@@ -278,13 +281,12 @@ async def players(
     if metric not in config.METRICS and metric != "combined":
         raise HTTPException(400, f"Unknown metric '{metric}'")
 
-    c1, c7 = _cutoffs()
     with db.session() as conn:
         if metric == "combined":
-            rows = db.combined_dashboard(conn, c1, c7)
+            rows = db.combined_dashboard(conn)
             label = "Combined resources"
         else:
-            rows = db.dashboard(conn, metric, c1, c7)
+            rows = db.dashboard(conn, metric)
             label = config.METRICS[metric]
 
     needle = q.strip().lower()
@@ -334,13 +336,17 @@ async def player_detail(player_id: int, days: int = Query(90, ge=1, le=365)) -> 
         for metric, label in config.METRICS.items():
             series = db.history(conn, player_id, metric, days=days)
             snap = db.player_snapshot(conn, player_id, metric)
+            delta_1d, delta_1d_at = _delta_info(series, 24, 12)
+            delta_7d, delta_7d_at = _delta_info(series, 24 * 7, 36)
             metrics[metric] = {
                 "label": label,
                 "score": int(snap["score"]) if snap else 0,
                 "record_date": snap["record_date"] if snap else None,
                 "day_rank": snap["rank"] if snap else None,
-                "delta_1d": _delta_from_series(series, 24),
-                "delta_7d": _delta_from_series(series, 24 * 7),
+                "delta_1d": delta_1d,
+                "delta_1d_at": delta_1d_at,
+                "delta_7d": delta_7d,
+                "delta_7d_at": delta_7d_at,
                 "history": series,
             }
 
@@ -352,13 +358,17 @@ async def player_detail(player_id: int, days: int = Query(90, ge=1, le=365)) -> 
             for date in (loot["record_date"], scav["record_date"])
             if date
         ]
+        delta_1d, delta_1d_at = _delta_info(combined_series, 24, 12)
+        delta_7d, delta_7d_at = _delta_info(combined_series, 24 * 7, 36)
         metrics["combined"] = {
             "label": "Combined resources",
             "score": loot["score"] + scav["score"],
             "record_date": max(dates) if dates else None,
             "day_rank": None,
-            "delta_1d": _delta_from_series(combined_series, 24),
-            "delta_7d": _delta_from_series(combined_series, 24 * 7),
+            "delta_1d": delta_1d,
+            "delta_1d_at": delta_1d_at,
+            "delta_7d": delta_7d,
+            "delta_7d_at": delta_7d_at,
             "history": combined_series,
             "components": {
                 "loot_res": {
@@ -515,12 +525,11 @@ async def _refresh_task() -> None:
 async def export_csv(metric: str = Query("loot_res")) -> Response:
     if metric not in config.METRICS and metric != "combined":
         raise HTTPException(400, f"Unknown metric '{metric}'")
-    c1, c7 = _cutoffs()
     with db.session() as conn:
         if metric == "combined":
-            rows = db.combined_dashboard(conn, c1, c7)
+            rows = db.combined_dashboard(conn)
         else:
-            rows = db.dashboard(conn, metric, c1, c7)
+            rows = db.dashboard(conn, metric)
 
     buffer = io.StringIO()
     writer = csv.writer(buffer)

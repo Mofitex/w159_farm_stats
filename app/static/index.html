@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>World 159 Loot Tracker — Tribal Wars</title>
   <meta name="description" content="Track resources plundered and resources gathered by every player in Tribal Wars world 159.">
-  <link rel="stylesheet" href="/static/style.css?v=4">
+  <link rel="stylesheet" href="/static/style.css?v=6">
 </head>
 <body>
   <header class="topbar">
@@ -157,8 +157,10 @@
       <strong>How this works.</strong> InnoGames does not expose a cumulative loot total publicly. The
       <em>“In a day”</em> rankings show each player's <strong>best single day</strong> for
       <em>Resources plundered</em> and <em>Resources gathered</em> (scavenging), plus the date that record was set.
-      This tracker snapshots both leaderboards once a day, so Δ 24h / Δ 7d show how much each player's
-      record has grown since then. Negative deltas are not expected; “—” means there is not enough history yet.
+      This tracker snapshots both leaderboards once a day. Δ 24h / Δ 7d compare the latest poll with
+      the closest poll ~24h / ~7d earlier — hover a delta to see the exact baseline. They measure
+      <strong>growth of the best-day record</strong>, not total resources gained in that period: a player
+      who loots a lot but does not beat their record shows 0. “—” means there is no suitable baseline yet.
       The <strong>Combined</strong> tab adds each player's plundered and gathered records together.
       The <strong>Guilds</strong> tab ranks every tribe by the sum of its members' combined totals.
       Data is collected from public guest pages of <strong>en159.tribalwars.net</strong>.
@@ -205,6 +207,6 @@
   </div>
 
   <div id="toast" aria-live="polite"></div>
-  <script src="/static/app.js?v=4"></script>
+  <script src="/static/app.js?v=6"></script>
 </body>
 </html>
