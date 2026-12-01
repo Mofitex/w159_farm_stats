@@ -4,14 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import csv
+import hmac
 import io
 import logging
-import time
 from contextlib import asynccontextmanager, suppress
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from fastapi import FastAPI, Header, HTTPException, Query
+from fastapi import FastAPI, Header, HTTPException, Query, Request
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 
@@ -29,21 +29,25 @@ log = logging.getLogger("twtracker")
 # --------------------------------------------------------------------------
 
 async def _scheduler() -> None:
+    # One full collection per UTC day, as soon as possible after 00:10 UTC.
+    # A failed attempt is retried after the 1 h floor.
     await asyncio.sleep(3)
-    interval = max(0.25, config.POLL_INTERVAL_HOURS) * 3600
     while True:
         try:
-            with db.session() as conn:
-                since_ok = db.seconds_since_last_ok(conn)
-            if since_ok is None or since_ok >= interval:
-                log.info("Starting scheduled refresh")
+            now = datetime.now(timezone.utc)
+            due_in = (scraper.next_rankings_at(now) - now).total_seconds()
+            if due_in <= 0:
+                wait = scraper.cooldown_remaining()
+                if wait > 0:
+                    await asyncio.sleep(min(wait + 5, 900))
+                    continue
+                log.info("Starting scheduled daily refresh")
                 try:
                     await scraper.run_refresh()
                 except Exception:
                     log.exception("Scheduled refresh failed")
-                await asyncio.sleep(interval)
                 continue
-            await asyncio.sleep(max(60, min(interval - since_ok, 900)))
+            await asyncio.sleep(max(30, min(due_in + 5, 900)))
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -68,12 +72,54 @@ app = FastAPI(
     title=f"Tribal Wars {config.WORLD} Loot Tracker",
     version="1.0.0",
     lifespan=lifespan,
+    docs_url="/docs" if config.ENABLE_DOCS else None,
+    redoc_url=None,
+    openapi_url="/openapi.json" if config.ENABLE_DOCS else None,
 )
+
+_SECURITY_HEADERS = {
+    "Content-Security-Policy": (
+        "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; "
+        "script-src 'self'; connect-src 'self'; object-src 'none'; "
+        "base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
+    ),
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "strict-origin-when-cross-origin",
+    "Permissions-Policy": "camera=(), microphone=(), geolocation=()",
+    "Cross-Origin-Opener-Policy": "same-origin",
+}
+
+
+@app.middleware("http")
+async def security_headers(request: Request, call_next):
+    response = await call_next(request)
+    for key, value in _SECURITY_HEADERS.items():
+        response.headers.setdefault(key, value)
+    if request.url.path.startswith("/api/"):
+        response.headers.setdefault("Cache-Control", "no-store")
+    return response
 
 app.mount("/static", StaticFiles(directory=config.STATIC_DIR), name="static")
 
-_last_public_refresh = 0.0
-_PUBLIC_REFRESH_COOLDOWN = 300.0
+
+
+class _SafeCsvWriter:
+    """csv.writer that neutralises spreadsheet formulas (CSV injection).
+
+    Player and tribe names are chosen by players; a name such as
+    ``=HYPERLINK(...)`` would otherwise run as a formula in Excel/Sheets.
+    """
+
+    _DANGEROUS = ("=", "+", "-", "@", "\t", "\r")
+
+    def __init__(self, buffer: io.StringIO) -> None:
+        self._writer = csv.writer(buffer)
+
+    def writerow(self, row: list[Any]) -> None:
+        self._writer.writerow(
+            ["'" + v if isinstance(v, str) and v.startswith(self._DANGEROUS) else v for v in row]
+        )
 
 
 # --------------------------------------------------------------------------
@@ -230,7 +276,7 @@ async def status() -> dict[str, Any]:
             "running": scraper.is_running(),
             "last_error": scraper.last_error(),
             "players": players,
-            "poll_interval_hours": config.POLL_INTERVAL_HOURS,
+            "poll_interval_hours": 24,
             "last_poll": last,
             "last_ok_poll": last_ok,
             "seconds_since_ok": since_ok,
@@ -258,12 +304,9 @@ async def status() -> dict[str, Any]:
                     else None
                 ),
             }
-        if last_ok and last_ok.get("finished_at"):
-            finished = _parse_iso(last_ok["finished_at"])
-            if finished:
-                payload["next_poll_at"] = (
-                    finished + timedelta(hours=config.POLL_INTERVAL_HOURS)
-                ).strftime("%Y-%m-%dT%H:%M:%SZ")
+        payload["next_poll_at"] = scraper.next_rankings_at().strftime(
+            "%Y-%m-%dT%H:%M:%SZ"
+        )
     return payload
 
 
@@ -487,31 +530,43 @@ async def daily_players(
 
 @app.post("/api/refresh")
 async def refresh() -> dict[str, Any]:
-    global _last_public_refresh
-    if scraper.is_running():
-        return {"started": False, "message": "A refresh is already running."}
-    now = time.monotonic()
-    if now - _last_public_refresh < _PUBLIC_REFRESH_COOLDOWN:
-        remaining = int(_PUBLIC_REFRESH_COOLDOWN - (now - _last_public_refresh))
-        return {
-            "started": False,
-            "message": f"Please wait {remaining}s before refreshing again.",
-        }
-    _last_public_refresh = now
-    asyncio.create_task(_refresh_task())
-    return {"started": True, "message": "Refresh started. This can take a minute or two."}
+    if not config.ALLOW_PUBLIC_REFRESH:
+        raise HTTPException(403, "Manual refresh is disabled on this server.")
+    return _start_refresh("Refresh started. This can take a few minutes.")
 
 
 @app.post("/api/cron/refresh")
 async def cron_refresh(
     x_refresh_token: str | None = Header(default=None),
 ) -> dict[str, Any]:
-    if not config.CRON_TOKEN or x_refresh_token != config.CRON_TOKEN:
+    if not config.CRON_TOKEN or not hmac.compare_digest(
+        (x_refresh_token or "").encode(), config.CRON_TOKEN.encode()
+    ):
         raise HTTPException(401, "Invalid refresh token")
+    return _start_refresh("Scheduled refresh started.")
+
+
+def _start_refresh(message: str) -> dict[str, Any]:
     if scraper.is_running():
         return {"started": False, "message": "A refresh is already running."}
+    wait = scraper.cooldown_remaining()
+    if wait > 0:
+        return {
+            "started": False,
+            "message": (
+                "Data was collected less than an hour ago (InnoGames allows at "
+                f"most one download per hour). Try again in {wait // 60 + 1} min."
+            ),
+            "retry_after": wait,
+        }
+    if not scraper.rankings_due():
+        nxt = scraper.next_rankings_at().strftime("%H:%M UTC on %Y-%m-%d")
+        message = (
+            "Today's rankings are already collected; only player/tribe data "
+            f"will be updated. Next rankings read at {nxt}."
+        )
     asyncio.create_task(_refresh_task())
-    return {"started": True, "message": "Scheduled refresh started."}
+    return {"started": True, "message": message}
 
 
 async def _refresh_task() -> None:
@@ -532,7 +587,7 @@ async def export_csv(metric: str = Query("loot_res")) -> Response:
             rows = db.dashboard(conn, metric)
 
     buffer = io.StringIO()
-    writer = csv.writer(buffer)
+    writer = _SafeCsvWriter(buffer)
     if metric == "combined":
         rows = _sort_rows(rows, "combined", "desc", default="combined")
         writer.writerow(
@@ -617,7 +672,7 @@ async def export_daily_csv() -> Response:
         days = db.daily_totals(conn)
 
     buffer = io.StringIO()
-    writer = csv.writer(buffer)
+    writer = _SafeCsvWriter(buffer)
     writer.writerow(
         ["date", "resources_plundered", "resources_gathered", "combined", "players"]
     )
@@ -650,7 +705,7 @@ async def export_daily_players_csv(date: str = Query("", max_length=16)) -> Resp
 
     rows = _sort_rows(rows, "combined", "desc", default="combined")
     buffer = io.StringIO()
-    writer = csv.writer(buffer)
+    writer = _SafeCsvWriter(buffer)
     writer.writerow(
         [
             "rank",
@@ -692,7 +747,7 @@ async def export_daily_players_csv(date: str = Query("", max_length=16)) -> Resp
 async def export_guilds_csv() -> Response:
     data = _guild_ranking()
     buffer = io.StringIO()
-    writer = csv.writer(buffer)
+    writer = _SafeCsvWriter(buffer)
     writer.writerow(
         [
             "rank",

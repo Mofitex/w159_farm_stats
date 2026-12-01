@@ -46,7 +46,7 @@ the **“In a day”** ranking:
 Each row contains the player, tribe, the **best-day score**, and the **date that record was set**.
 The tracker therefore:
 
-* snapshots both leaderboards on every poll (every 24 h by default);
+* snapshots both leaderboards once per UTC day, after 00:10 UTC;
 * computes 24 h and 7 d **deltas from record growth**;
 * keeps full history in SQLite so charts get better over time.
 
@@ -78,9 +78,29 @@ Environment variables (all optional):
 | Variable | Default | Description |
 | --- | --- | --- |
 | `TW_WORLD` | `en159` | World subdomain, e.g. `en157` |
-| `POLL_INTERVAL_HOURS` | `24` | Background collection interval (hours) |
-| `REQUEST_DELAY` | `0.6` | Seconds between page requests |
+| `REQUEST_DELAY` | `1.0` | Seconds between page requests (minimum 0.5) |
 | `MAX_PAGES` | `400` | Safety cap on leaderboard pagination |
+| `REFRESH_TOKEN` | *(empty)* | Secret for `POST /api/cron/refresh`; empty disables the endpoint |
+| `ALLOW_PUBLIC_REFRESH` | `1` | Show a working "Refresh now" button to visitors (`0` returns 403) |
+| `TW_CONTACT` | *(empty)* | URL or forum nick added to the User-Agent so InnoGames can reach you |
+| `ENABLE_DOCS` | `0` | Expose `/docs` and `/openapi.json` |
+
+### Rate limit towards InnoGames
+
+**"In a day" rankings:** read **once per UTC day**, never before **00:10 UTC** (so the game has
+finished processing the previous day). Once today's rankings are stored, any manual or cron
+refresh only updates `player.txt` / `ally.txt` (names, tribes, points) and does **not** request
+the ranking pages again. Between 00:00 and 00:10 UTC the rankings are never requested.
+
+**World files:**
+
+InnoGames regenerates the public world data once per hour and asks tools not to download it
+more often. The tracker enforces a **hard 1-hour floor** between collections, counted from the
+start of the previous attempt (failed ones included). The scheduler, the "Refresh now" button and
+the cron endpoint all obey it; there is no setting to lower it.
+
+World files are fetched as `/map/ally.txt.gz` and `/map/player.txt.gz` (falling back to the plain
+`.txt` only if the compressed copy fails).
 
 The database lives at `data/tracker.db`.
 
@@ -148,7 +168,6 @@ Use the included `Dockerfile` on any host with a persistent volume
 - Environment:
   - `TW_DATA_DIR=/data`
   - `REFRESH_TOKEN=<long random secret>`
-  - `POLL_INTERVAL_HOURS=24`
 - Health check path: `/api/health`
 - The app listens on `$PORT` (default `8000`)
 
@@ -161,7 +180,7 @@ Render example:
 
 ### 3. Daily refresh at a fixed time
 
-The included workflow `.github/workflows/daily-refresh.yml` runs at **06:00 UTC**,
+The included workflow `.github/workflows/daily-refresh.yml` runs at **00:20 UTC**,
 calls the secured endpoint and waits for completion.
 
 In the GitHub repo, open **Settings → Secrets and variables → Actions** and add:

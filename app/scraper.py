@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import gzip
 import html
 import logging
 import re
@@ -72,6 +73,40 @@ def is_running() -> bool:
     return _running or _lock.locked()
 
 
+def _rankings_cutoff(now: datetime) -> datetime:
+    return now.replace(
+        hour=config.RANKINGS_HOUR_UTC,
+        minute=config.RANKINGS_MINUTE_UTC,
+        second=0,
+        microsecond=0,
+    )
+
+
+def next_rankings_at(now: datetime | None = None) -> datetime:
+    """Earliest moment the "In a day" rankings may be read again."""
+    now = now or datetime.now(timezone.utc)
+    cutoff = _rankings_cutoff(now)
+    if now < cutoff:
+        return cutoff  # before 00:10 UTC: wait for today's window
+    with db.session() as conn:
+        done = db.rankings_fetched_since(conn, cutoff.strftime("%Y-%m-%dT%H:%M:%SZ"))
+    return cutoff + timedelta(days=1) if done else now
+
+
+def rankings_due(now: datetime | None = None) -> bool:
+    now = now or datetime.now(timezone.utc)
+    return next_rankings_at(now) <= now
+
+
+def cooldown_remaining() -> int:
+    """Seconds until another collection may start (0 = allowed now)."""
+    with db.session() as conn:
+        since = db.seconds_since_last_attempt(conn)
+    if since is None:
+        return 0
+    return max(0, int(config.MIN_REFRESH_SECONDS - since))
+
+
 def last_error() -> str | None:
     return _last_error
 
@@ -97,14 +132,38 @@ async def _fetch(client: httpx.AsyncClient, url: str, retries: int = 3) -> str:
     raise RuntimeError(str(last) if last else f"Failed to fetch {url}")
 
 
+async def _fetch_world_file(client: httpx.AsyncClient, name: str) -> str:
+    """Download /map/<name>.txt, preferring the gzip-compressed copy.
+
+    InnoGames publishes every world data file also as ``<name>.txt.gz``,
+    which is several times smaller. Fall back to the plain file only if the
+    compressed one is unavailable.
+    """
+    url = f"{config.BASE_URL}/map/{name}.txt.gz"
+    try:
+        response = await client.get(url)
+        if response.status_code == 200:
+            raw = response.content
+            # httpx already undoes a gzip *Content-Encoding*; a .gz file is
+            # usually served as application/gzip and must be unpacked here.
+            if raw[:2] == b"\x1f\x8b":
+                raw = gzip.decompress(raw)
+            return raw.decode("utf-8", errors="replace")
+        log.warning("%s returned HTTP %s, falling back to .txt", url, response.status_code)
+    except (httpx.HTTPError, OSError, EOFError) as exc:
+        log.warning("%s failed (%s), falling back to .txt", url, exc)
+    await asyncio.sleep(config.REQUEST_DELAY)
+    return await _fetch(client, f"{config.BASE_URL}/map/{name}.txt", retries=1)
+
+
 # --------------------------------------------------------------------------
 # World data
 # --------------------------------------------------------------------------
 
 async def fetch_world(client: httpx.AsyncClient) -> list[dict[str, Any]]:
-    allies_txt = await _fetch(client, f"{config.BASE_URL}/map/ally.txt")
+    allies_txt = await _fetch_world_file(client, "ally")
     await asyncio.sleep(config.REQUEST_DELAY)
-    players_txt = await _fetch(client, f"{config.BASE_URL}/map/player.txt")
+    players_txt = await _fetch_world_file(client, "player")
 
     allies: dict[int, str] = {}
     for line in allies_txt.splitlines():
@@ -215,6 +274,54 @@ async def fetch_ranking(
 # Orchestration
 # --------------------------------------------------------------------------
 
+def _http_client() -> httpx.AsyncClient:
+    return httpx.AsyncClient(
+        headers={"User-Agent": config.USER_AGENT},
+        timeout=httpx.Timeout(30.0, connect=15.0),
+        follow_redirects=True,
+    )
+
+
+async def _refresh_world_only() -> dict[str, Any]:
+    """Update names/tribes/points from the world files, no ranking pages.
+
+    Called (under _lock) when today's "In a day" rankings were already read.
+    No snapshots are written, so scores and deltas stay untouched.
+    """
+    global _running, _last_error
+    _running = True
+    poll_id: int | None = None
+    try:
+        with db.session() as conn:
+            poll_id = db.create_poll(conn, db.utcnow(), "world")
+        async with _http_client() as client:
+            players = await fetch_world(client)
+        with db.session() as conn:
+            db.upsert_players(conn, players, db.utcnow())
+            db.finish_poll(conn, poll_id, "ok", 0)
+        _last_error = None
+        nxt = next_rankings_at().strftime("%Y-%m-%d %H:%M UTC")
+        log.info("World-only refresh complete: %s players", len(players))
+        return {
+            "started": True,
+            "ok": True,
+            "poll_id": poll_id,
+            "players": len(players),
+            "rows": 0,
+            "rankings": False,
+            "message": f"Rankings already collected today; next read {nxt}.",
+        }
+    except Exception as exc:
+        _last_error = str(exc)
+        log.exception("World refresh failed")
+        if poll_id is not None:
+            with db.session() as conn:
+                db.finish_poll(conn, poll_id, "error", 0, str(exc))
+        raise
+    finally:
+        _running = False
+
+
 async def run_refresh() -> dict[str, Any]:
     global _running, _last_error
 
@@ -222,19 +329,28 @@ async def run_refresh() -> dict[str, Any]:
         return {"started": False, "message": "A refresh is already running."}
 
     async with _lock:
+        # Hard floor between collections (checked under the lock so two
+        # triggers cannot both pass it).
+        wait = cooldown_remaining()
+        if wait > 0:
+            return {
+                "started": False,
+                "message": (
+                    f"Data was collected less than an hour ago. "
+                    f"Next refresh allowed in {wait // 60} min."
+                ),
+                "retry_after": wait,
+            }
+        if not rankings_due():
+            return await _refresh_world_only()
         _running = True
         started = db.utcnow()
         poll_id: int | None = None
         try:
             with db.session() as conn:
-                poll_id = db.create_poll(conn, started)
+                poll_id = db.create_poll(conn, started, "full")
 
-            timeout = httpx.Timeout(30.0, connect=15.0)
-            async with httpx.AsyncClient(
-                headers={"User-Agent": config.USER_AGENT},
-                timeout=timeout,
-                follow_redirects=True,
-            ) as client:
+            async with _http_client() as client:
                 players = await fetch_world(client)
                 await asyncio.sleep(config.REQUEST_DELAY)
 
@@ -298,6 +414,7 @@ async def run_refresh() -> dict[str, Any]:
                 "poll_id": poll_id,
                 "players": len(players),
                 "rows": total_rows,
+                "rankings": True,
             }
         except Exception as exc:
             _last_error = str(exc)

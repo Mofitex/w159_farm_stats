@@ -1,0 +1,35 @@
+# Production stack: the tracker behind Caddy (automatic HTTPS).
+# Configure DOMAIN and TW_CONTACT in a .env file next to this one.
+services:
+  app:
+    build: .
+    restart: unless-stopped
+    environment:
+      TW_CONTACT: ${TW_CONTACT:-}
+      ALLOW_PUBLIC_REFRESH: ${ALLOW_PUBLIC_REFRESH:-1}
+      REFRESH_TOKEN: ${REFRESH_TOKEN:-}
+    volumes:
+      - appdata:/app/data
+    # Only reachable through Caddy, never directly from the internet.
+    expose:
+      - "8000"
+
+  caddy:
+    image: caddy:2.8
+    restart: unless-stopped
+    depends_on:
+      - app
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      DOMAIN: ${DOMAIN:?Set DOMAIN in .env}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+volumes:
+  appdata:
+  caddy_data:
+  caddy_config:

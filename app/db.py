@@ -73,6 +73,12 @@ def init_db() -> None:
             """
         )
         conn.commit()
+        # Migration: 'full' polls fetch the "In a day" rankings and write
+        # snapshots; 'world' polls only refresh player.txt / ally.txt.
+        poll_cols = {r[1] for r in conn.execute("PRAGMA table_info(polls)")}
+        if "kind" not in poll_cols:
+            conn.execute("ALTER TABLE polls ADD COLUMN kind TEXT NOT NULL DEFAULT 'full'")
+            conn.commit()
         with conn:
             conn.execute(
                 """
@@ -110,11 +116,11 @@ def session() -> Iterator[sqlite3.Connection]:
 # Poll lifecycle
 # --------------------------------------------------------------------------
 
-def create_poll(conn: sqlite3.Connection, started_at: str) -> int:
+def create_poll(conn: sqlite3.Connection, started_at: str, kind: str = "full") -> int:
     with conn:
         cur = conn.execute(
-            "INSERT INTO polls (started_at, status) VALUES (?, 'running')",
-            (started_at,),
+            "INSERT INTO polls (started_at, status, kind) VALUES (?, 'running', ?)",
+            (started_at, kind),
         )
     return int(cur.lastrowid)
 
@@ -136,25 +142,50 @@ def finish_poll(
 def last_poll(conn: sqlite3.Connection, only_ok: bool = False) -> dict[str, Any] | None:
     sql = "SELECT * FROM polls"
     if only_ok:
-        sql += " WHERE status='ok'"
+        # "Last successful poll" means the last time the rankings were read.
+        sql += " WHERE status='ok' AND kind='full'"
     sql += " ORDER BY id DESC LIMIT 1"
     row = conn.execute(sql).fetchone()
     return dict(row) if row else None
 
 
-def seconds_since_last_ok(conn: sqlite3.Connection) -> float | None:
-    row = conn.execute(
-        "SELECT finished_at FROM polls WHERE status='ok' ORDER BY id DESC LIMIT 1"
-    ).fetchone()
-    if not row or not row["finished_at"]:
+def _seconds_since(value: str | None) -> float | None:
+    if not value:
         return None
     try:
-        ts = datetime.strptime(row["finished_at"], "%Y-%m-%dT%H:%M:%SZ").replace(
-            tzinfo=timezone.utc
-        )
+        ts = datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
     except ValueError:
         return None
     return (datetime.now(timezone.utc) - ts).total_seconds()
+
+
+def seconds_since_last_ok(conn: sqlite3.Connection) -> float | None:
+    row = conn.execute(
+        "SELECT finished_at FROM polls WHERE status='ok' AND kind='full' "
+        "ORDER BY id DESC LIMIT 1"
+    ).fetchone()
+    return _seconds_since(row["finished_at"]) if row else None
+
+
+def seconds_since_last_attempt(conn: sqlite3.Connection) -> float | None:
+    """Seconds since the most recent poll *started*, whatever its outcome.
+
+    Used to enforce the minimum gap between requests to InnoGames: failed
+    polls count too, so errors never turn into a retry storm.
+    """
+    row = conn.execute(
+        "SELECT started_at FROM polls ORDER BY id DESC LIMIT 1"
+    ).fetchone()
+    return _seconds_since(row["started_at"]) if row else None
+
+
+def rankings_fetched_since(conn: sqlite3.Connection, since_iso: str) -> bool:
+    """True if the "In a day" rankings were read successfully at/after since_iso."""
+    row = conn.execute(
+        "SELECT 1 FROM polls WHERE status='ok' AND kind='full' AND started_at >= ? LIMIT 1",
+        (since_iso,),
+    ).fetchone()
+    return row is not None
 
 
 # --------------------------------------------------------------------------

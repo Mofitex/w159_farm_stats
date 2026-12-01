@@ -2,8 +2,9 @@ name: Daily data refresh
 
 on:
   schedule:
-    # 06:00 UTC every day. Adjust to your preferred fixed UTC time.
-    - cron: "0 6 * * *"
+    # 00:20 UTC: after the 00:10 UTC rankings window opens. The app itself
+    # refuses to read the "In a day" rankings more than once per UTC day.
+    - cron: "20 0 * * *"
   workflow_dispatch:
 
 permissions:
